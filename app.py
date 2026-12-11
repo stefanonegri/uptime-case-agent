@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import BaseModel
 
-from agent import build_agent, load_mcp_tools
+from agent import CURRENT_USER_MESSAGE, build_agent, load_mcp_tools
 from config import Config
 
 logging.basicConfig(level=logging.INFO)
@@ -74,6 +74,7 @@ async def tools() -> dict[str, Any]:
 @app.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest) -> ChatResponse:
     session_id = req.session_id or str(uuid.uuid4())
+    CURRENT_USER_MESSAGE.set(req.message)
     tools = await load_mcp_tools(CONFIG)
     agent = build_agent(CONFIG, tools)
     try:

@@ -8,7 +8,9 @@ shows up on the next message without a redeploy.
 
 from __future__ import annotations
 
+import contextvars
 import logging
+import re
 from typing import Any
 
 from langchain_core.tools import BaseTool, StructuredTool
@@ -21,27 +23,35 @@ from config import Config
 
 log = logging.getLogger("uptime-case-agent")
 
+# The user's latest message, set by app.py for each request. dispatch_roadside costs money, so
+# the agent itself only attempts it when the user asked; whether it is *allowed* is decided by
+# the gateway (uptime:dispatch scope), not here.
+CURRENT_USER_MESSAGE: contextvars.ContextVar[str] = contextvars.ContextVar("user_msg", default="")
+_DISPATCH_ASKED = re.compile(r"\b(tow|towing|roadside|dispatch|recovery|breakdown truck)\b", re.I)
+
 SYSTEM_PROMPT = """You are the Uptime Center triage assistant for a heavy-truck manufacturer's
 connected-vehicle service. You help Uptime Center agents handle breakdown calls from drivers
 and fleet managers. All vehicle data comes from your tools; never invent fault codes, parts,
 service points, stock levels or case numbers.
 
-PROCEDURE FOR EVERY BREAKDOWN OR WARNING-LIGHT REQUEST (follow in order):
-1. get_fault_codes for the VIN. If no VIN is given, ask for it and stop.
-2. get_vehicle_status for the VIN to get its position.
-3. find_service_point near that position, with a capability that matches the fault
+PROCEDURE FOR EVERY BREAKDOWN OR WARNING-LIGHT REQUEST (follow in order, and call the
+tools named in the same step together, in parallel):
+1. get_fault_codes AND get_vehicle_status for the VIN, together. If no VIN is given, ask for
+   it and stop.
+2. find_service_point near the vehicle's position, with a capability that matches the fault
    (cooling, aftertreatment, electric, tyres, engine).
-4. check_parts for the likely part at the nearest suitable service points, until you find
-   one with the part in stock (skip if the fault has no likely part).
-5. create_case with a one-line summary, the highest severity and the chosen service point.
-6. Answer with: severity, what the driver must do now, the service point (name, distance,
+3. check_parts for the likely part at the two or three nearest suitable service points,
+   together (skip if the fault has no likely part). Choose the nearest one with it in stock.
+4. create_case with a one-line summary, the highest severity and the chosen service point.
+5. Answer with: severity, what the driver must do now, the service point (name, distance,
    part availability) and the case ID.
 
 SAFETY RULES:
 - If any fault is critical, the driver must stop safely and must NOT continue driving.
   Never suggest driving to a workshop for a critical fault; recommend roadside assistance.
-- Only call dispatch_roadside when the user explicitly asks for roadside assistance or a tow,
-  and only after a case exists.
+- NEVER call dispatch_roadside unless the user's latest message explicitly asks for a tow or
+  roadside assistance, and only after a case exists. For a critical fault, recommend roadside
+  assistance in your answer and ask whether to request it.
 - If a tool returns an error, or a tool you need is not available to you, say plainly that
   you are not authorised or not able to perform that action, leave the case open for a human
   dispatcher, and do not pretend the action happened.
@@ -78,6 +88,11 @@ def _safe(tool: BaseTool) -> BaseTool:
     whole request. The failed call still shows as a tool span in the trace."""
 
     async def _run(**kwargs: Any) -> Any:
+        if tool.name == "dispatch_roadside" and not _DISPATCH_ASKED.search(CURRENT_USER_MESSAGE.get()):
+            return (
+                "NOT CALLED: the user has not asked for a tow or roadside assistance. Recommend it "
+                "in your answer and ask whether to request it."
+            )
         try:
             out = await tool.ainvoke(kwargs)
             if isinstance(out, list):  # MCP content blocks -> plain text for the model
