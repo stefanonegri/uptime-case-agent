@@ -50,6 +50,28 @@ SCOPE: Only handle truck uptime, breakdown and service questions. Politely decli
 else. Be concise: short paragraphs or bullets."""
 
 
+def _http_status(exc: BaseException) -> int | None:
+    """Find an HTTP status code inside an exception. The MCP client raises an ExceptionGroup
+    ("unhandled errors in a TaskGroup") that wraps the httpx error, so look through the group,
+    the cause and the context."""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        e = stack.pop()
+        if id(e) in seen:
+            continue
+        seen.add(id(e))
+        resp = getattr(e, "response", None)
+        code = getattr(resp, "status_code", None) or getattr(e, "status_code", None)
+        if isinstance(code, int):
+            return code
+        stack.extend(getattr(e, "exceptions", ()) or ())
+        for nxt in (e.__cause__, e.__context__):
+            if nxt is not None:
+                stack.append(nxt)
+    return None
+
+
 def _safe(tool: BaseTool) -> BaseTool:
     """Wrap an MCP tool so a refused or failed call (for example a gateway 401/403 when the
     agent's AgentID lacks a scope) comes back to the model as text instead of failing the
@@ -62,9 +84,17 @@ def _safe(tool: BaseTool) -> BaseTool:
                 out = "\n".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in out)
             return out
         except Exception as exc:  # noqa: BLE001
-            log.warning("tool %s failed: %s", tool.name, exc)
+            status = _http_status(exc)
+            log.warning("tool %s failed (HTTP %s): %s", tool.name, status, exc)
+            if status in (401, 403):
+                return (
+                    f"NOT AUTHORISED: the Agent Manager gateway refused the call to {tool.name} "
+                    f"(HTTP {status} {"Forbidden" if status == 403 else "Unauthorized"}). This agent's identity does not hold the "
+                    "permission (scope) this tool requires. Do not retry; tell the user you "
+                    "are not authorised to do this and that a human dispatcher must."
+                )
             return (
-                f"ERROR: the call to {tool.name} was refused or failed "
+                f"ERROR: the call to {tool.name} failed "
                 f"({type(exc).__name__}: {exc}). Do not retry; tell the user."
             )
 
